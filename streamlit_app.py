@@ -54,8 +54,7 @@ if up:
             if k_c: df_c['kWh'] = pd.to_numeric(df_c[k_c].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
         
         df_c = df_c.dropna(subset=['Datetime'])
-        if df_c.empty: st.error("Impossibile leggere le date nel file. Controlla il formato.")
-        else:
+        if not df_c.empty:
             anno, mese = df_c['Datetime'].dt.year.iloc[0], df_c['Datetime'].dt.month.iloc[0]
             st.info(f"Periodo rilevato: {mese}/{anno}")
             df_gme = load_data_auto(anno)
@@ -63,8 +62,7 @@ if up:
                 cd, co, cp = next(c for c in df_gme.columns if 'Data' in c), next(c for c in df_gme.columns if 'Ora' in c), next(c for c in df_gme.columns if 'PUN' in c)
                 df_gme['Data_DT'] = pd.to_datetime(df_gme[cd].astype(str), format='%Y%m%d', errors='coerce')
                 df_p = df_gme[df_gme['Data_DT'].dt.month == mese].copy()
-                if df_p.empty: st.error(f"Dati GME non disponibili per il mese {mese}")
-                else:
+                if not df_p.empty:
                     df_p['Ora_Pulita'] = df_p[co].astype(int)
                     df_p[cp] = pd.to_numeric(df_p[cp].astype(str).str.replace(',', '.'), errors='coerce')
                     fest = get_festivita_italiane(anno)
@@ -72,14 +70,24 @@ if up:
                     p1, p2, p3, p0 = df_p[df_p['Fascia']=='F1'][cp].mean()/1000, df_p[df_p['Fascia']=='F2'][cp].mean()/1000, df_p[df_p['Fascia']=='F3'][cp].mean()/1000, df_p[cp].mean()/1000
                     df_c['Fascia'] = df_c.apply(lambda r: assegna_fascia(r, fest), axis=1)
                     ct, c1, c2, c3 = df_c['kWh'].sum(), df_c[df_c['Fascia']=='F1']['kWh'].sum(), df_c[df_c['Fascia']=='F2']['kWh'].sum(), df_c[df_c['Fascia']=='F3']['kWh'].sum()
+                    
                     st.subheader("Riquadro 1: Monoraria (F0)")
-                    r1, r2, r3 = st.columns(3)
-                    r1.metric("Energia Totale (kWh)", f"{ct:,.2f}")
-                    r2.metric("PUN F0 (€/kWh)", f"{p0:.6f}")
-                    r3.metric("Totale Spesa F0", f"€ {ct*p0:,.2f}")
+                    s0 = ct * p0
+                    st.write(f"**Energia Totale:** {ct:,.2f} kWh".replace(',', 'X').replace('.', ',').replace('X', '.'))
+                    st.write(f"**PUN F0:** {p0:.6f} €/kWh".replace('.', ','))
+                    st.write(f"**Totale Spesa F0:** € {s0:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.'))
+                    
                     st.subheader("Riquadro 2: Fasce (F1, F2, F3)")
                     s1, s2, s3 = c1*p1, c2*p2, c3*p3
                     res = pd.DataFrame({"Fascia":["F1","F2","F3","TOTALE"],"Energia (kWh)":[c1,c2,c3,ct],"Prezzo (€/kWh)":[p1,p2,p3,None],"Totale (€)":[s1,s2,s3,s1+s2+s3]})
-                    st.table(res.style.format({'Energia (kWh)':'{:.2f}','Prezzo (€/kWh)':'{:.6f}','Totale (€)':'{:.2f}'}, na_rep="-"))
-            else: st.error(f"File GME per l'anno {anno} non trovato.")
+                    
+                    def fmt_it(val):
+                        if pd.isna(val): return "-"
+                        return f"{val:,.2f}".replace(',', 'X').replace('.', ',').replace('X', '.')
+                    def fmt_prezzo(val):
+                        if pd.isna(val): return "-"
+                        return f"{val:.6f}".replace('.', ',')
+
+                    st.table(res.style.format({'Energia (kWh)': fmt_it, 'Prezzo (€/kWh)': fmt_prezzo, 'Totale (€)': fmt_it}))
+            else: st.error(f"File GME {anno} non trovato.")
     except Exception as e: st.error(f"Errore: {e}")
