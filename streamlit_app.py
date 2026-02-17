@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import datetime
 import glob
+import io
 
 def get_festivita_italiane(anno):
     festivita = [
@@ -46,7 +47,6 @@ def load_data_auto(anno):
     if not files:
         return None
     filepath = files[0]
-    # Aggiunto on_bad_lines per ignorare righe sporche e engine per stabilità
     if filepath.endswith('.csv'):
         df = pd.read_csv(filepath, sep=None, engine='python', on_bad_lines='skip')
     else:
@@ -62,24 +62,42 @@ uploaded_file = st.file_uploader("Trascina qui il file Excel o CSV della curva",
 
 if uploaded_file:
     try:
+        # Caricamento con gestione separatore e decimali
         if uploaded_file.name.endswith('.csv'):
-            # Rilevamento automatico separatore e gestione errori righe
-            df_carico = pd.read_csv(uploaded_file, sep=None, engine='python', on_bad_lines='skip')
+            df_carico = pd.read_csv(uploaded_file, sep=';', decimal=',', engine='python', on_bad_lines='skip')
         else:
             df_carico = pd.read_excel(uploaded_file)
         
-        col_dt = next((c for c in df_carico.columns if any(x in str(c) for x in ['Data', 'Time', 'Date'])), None)
-        col_kwh = next((c for c in df_carico.columns if any(x in str(c) for x in ['Consum', 'kWh', 'Valore'])), None)
-        
-        if not col_dt or not col_kwh:
-            st.error("Non ho trovato le colonne della Data o del Consumo nel file caricato.")
+        # LOGICA PER FORMATO ORIZZONTALE (Giorno + intervalli orari)
+        if 'Giorno' in df_carico.columns and any('-' in str(c) for c in df_carico.columns):
+            id_vars = ['Giorno']
+            value_vars = [c for c in df_carico.columns if '-' in str(c)]
+            df_melted = df_carico.melt(id_vars=id_vars, value_vars=value_vars, var_name='Intervallo', value_name='kWh')
+            # Creazione colonna Datetime: prende la data e l'ora di inizio dell'intervallo
+            df_melted['Ora_Inizio'] = df_melted['Intervallo'].str.split('-').str[0]
+            df_melted['Datetime'] = pd.to_datetime(df_melted['Giorno'] + ' ' + df_melted['Ora_Inizio'], dayfirst=True)
+            df_carico = df_melted
+            col_dt = 'Datetime'
+            col_kwh = 'kWh'
         else:
-            df_carico['Datetime'] = pd.to_datetime(df_carico[col_dt])
+            # Formato Standard (Verticale)
+            col_dt = next((c for c in df_carico.columns if any(x in str(c) for x in ['Data', 'Time', 'Date'])), None)
+            col_kwh = next((c for c in df_carico.columns if any(x in str(c) for x in ['Consum', 'kWh', 'Valore'])), None)
+            if col_dt:
+                df_carico['Datetime'] = pd.to_datetime(df_carico[col_dt], dayfirst=True)
+
+        if not col_dt or not col_kwh:
+            st.error(f"Formato file non riconosciuto. Colonne trovate: {list(df_carico.columns)}")
+        else:
+            # Rimuove righe con valori nulli o non validi
+            df_carico = df_carico.dropna(subset=['Datetime', col_kwh])
+            
             anno_curva = df_carico['Datetime'].dt.year.iloc[0]
             mese_curva = df_carico['Datetime'].dt.month.iloc[0]
             
             st.info(f"Rilevato periodo: {mese_curva}/{anno_curva}")
 
+            # 2. Caricamento Dati GME dal Repository
             df_raw = load_data_auto(anno_curva)
             
             if df_raw is not None:
@@ -94,18 +112,21 @@ if uploaded_file:
                 festivita = get_festivita_italiane(anno_curva)
                 df_pun_mese['Fascia'] = df_pun_mese.apply(lambda r: assegna_fascia(r, festivita), axis=1)
 
+                # Prezzi medi PUN in €/kWh
                 f1_pr = df_pun_mese[df_pun_mese['Fascia'] == 'F1'][col_pun].mean() / 1000
                 f2_pr = df_pun_mese[df_pun_mese['Fascia'] == 'F2'][col_pun].mean() / 1000
                 f3_pr = df_pun_mese[df_pun_mese['Fascia'] == 'F3'][col_pun].mean() / 1000
                 f0_pr = df_pun_mese[col_pun].mean() / 1000
 
+                # 3. Calcolo Consumi su Fasce
                 df_carico['Fascia'] = df_carico.apply(lambda r: assegna_fascia(r, festivita), axis=1)
+                
                 consumo_tot = df_carico[col_kwh].sum()
                 cons_f1 = df_carico[df_carico['Fascia'] == 'F1'][col_kwh].sum()
                 cons_f2 = df_carico[df_carico['Fascia'] == 'F2'][col_kwh].sum()
                 cons_f3 = df_carico[df_carico['Fascia'] == 'F3'][col_kwh].sum()
 
-                # --- RIQUADRO 1 ---
+                # --- RIQUADRO 1: MONORARIA ---
                 st.markdown("---")
                 st.subheader("Riquadro 1: Calcolo su Base Monoraria (F0)")
                 spesa_f0 = consumo_tot * f0_pr
@@ -114,7 +135,7 @@ if uploaded_file:
                 c2.metric("PUN Medio F0 (€/kWh)", f"{f0_pr:.6f}")
                 c3.metric("Totale Spesa F0", f"€ {spesa_f0:,.2f}")
 
-                # --- RIQUADRO 2 ---
+                # --- RIQUADRO 2: FASCE ---
                 st.markdown("---")
                 st.subheader("Riquadro 2: Calcolo su Fasce (F1, F2, F3)")
                 spesa_f1, spesa_f2, spesa_f3 = cons_f1*f1_pr, cons_f2*f2_pr, cons_f3*f3_pr
@@ -128,7 +149,7 @@ if uploaded_file:
                 })
                 st.table(res_fasce.style.format({'Energia (kWh)': '{:.2f}', 'Prezzo (€/kWh)': '{:.6f}', 'Totale (€)': '{:.2f}'}, na_rep="-"))
             else:
-                st.error(f"File GME per l'anno {anno_curva} non trovato nel repository.")
+                st.error(f"File GME per l'anno {anno_curva} non trovato nel repository (es. Anno {anno_curva}.xlsx)")
 
     except Exception as e:
-        st.error(f"Errore durante l'elaborazione: {e}")
+        st.error(f"Errore durante l'elaborazione del file: {e}")
