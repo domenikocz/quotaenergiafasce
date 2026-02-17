@@ -62,42 +62,48 @@ uploaded_file = st.file_uploader("Trascina qui il file Excel o CSV della curva",
 
 if uploaded_file:
     try:
-        # Caricamento con gestione separatore e decimali
         if uploaded_file.name.endswith('.csv'):
             df_carico = pd.read_csv(uploaded_file, sep=';', decimal=',', engine='python', on_bad_lines='skip')
         else:
             df_carico = pd.read_excel(uploaded_file)
         
-        # LOGICA PER FORMATO ORIZZONTALE (Giorno + intervalli orari)
+        # LOGICA PER FORMATO ORIZZONTALE (Giorno + intervalli 00:00-00:15...)
         if 'Giorno' in df_carico.columns and any('-' in str(c) for c in df_carico.columns):
             id_vars = ['Giorno']
             value_vars = [c for c in df_carico.columns if '-' in str(c)]
             df_melted = df_carico.melt(id_vars=id_vars, value_vars=value_vars, var_name='Intervallo', value_name='kWh')
-            # Creazione colonna Datetime: prende la data e l'ora di inizio dell'intervallo
-            df_melted['Ora_Inizio'] = df_melted['Intervallo'].str.split('-').str[0]
-            df_melted['Datetime'] = pd.to_datetime(df_melted['Giorno'] + ' ' + df_melted['Ora_Inizio'], dayfirst=True)
+            
+            # CORREZIONE: Forza Giorno e Ora a stringa per evitare l'errore ufunc 'add'
+            df_melted['Giorno'] = df_melted['Giorno'].astype(str)
+            df_melted['Ora_Inizio'] = df_melted['Intervallo'].str.split('-').str[0].astype(str)
+            
+            # Creazione Datetime
+            df_melted['Datetime'] = pd.to_datetime(df_melted['Giorno'] + ' ' + df_melted['Ora_Inizio'], dayfirst=True, errors='coerce')
+            
+            # CORREZIONE: Forza i kWh a numerico (gestendo eventuali virgole residue o sporcizia)
+            df_melted['kWh'] = pd.to_numeric(df_melted['kWh'].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
+            
             df_carico = df_melted
             col_dt = 'Datetime'
             col_kwh = 'kWh'
         else:
-            # Formato Standard (Verticale)
+            # Formato Verticale
             col_dt = next((c for c in df_carico.columns if any(x in str(c) for x in ['Data', 'Time', 'Date'])), None)
             col_kwh = next((c for c in df_carico.columns if any(x in str(c) for x in ['Consum', 'kWh', 'Valore'])), None)
             if col_dt:
-                df_carico['Datetime'] = pd.to_datetime(df_carico[col_dt], dayfirst=True)
+                df_carico['Datetime'] = pd.to_datetime(df_carico[col_dt], dayfirst=True, errors='coerce')
+            if col_kwh:
+                df_carico[col_kwh] = pd.to_numeric(df_carico[col_kwh].astype(str).str.replace(',', '.'), errors='coerce').fillna(0)
 
         if not col_dt or not col_kwh:
-            st.error(f"Formato file non riconosciuto. Colonne trovate: {list(df_carico.columns)}")
+            st.error(f"Formato file non riconosciuto. Colonne: {list(df_carico.columns)}")
         else:
-            # Rimuove righe con valori nulli o non validi
-            df_carico = df_carico.dropna(subset=['Datetime', col_kwh])
-            
+            df_carico = df_carico.dropna(subset=['Datetime'])
             anno_curva = df_carico['Datetime'].dt.year.iloc[0]
             mese_curva = df_carico['Datetime'].dt.month.iloc[0]
             
             st.info(f"Rilevato periodo: {mese_curva}/{anno_curva}")
 
-            # 2. Caricamento Dati GME dal Repository
             df_raw = load_data_auto(anno_curva)
             
             if df_raw is not None:
@@ -109,16 +115,17 @@ if uploaded_file:
                 df_pun_mese = df_raw[df_raw['Data_DT'].dt.month == mese_curva].copy()
                 df_pun_mese['Ora_Pulita'] = df_pun_mese[col_ora_gme].astype(int)
                 
+                # Assicura che il PUN sia numerico
+                df_pun_mese[col_pun] = pd.to_numeric(df_pun_mese[col_pun].astype(str).str.replace(',', '.'), errors='coerce')
+                
                 festivita = get_festivita_italiane(anno_curva)
                 df_pun_mese['Fascia'] = df_pun_mese.apply(lambda r: assegna_fascia(r, festivita), axis=1)
 
-                # Prezzi medi PUN in €/kWh
                 f1_pr = df_pun_mese[df_pun_mese['Fascia'] == 'F1'][col_pun].mean() / 1000
                 f2_pr = df_pun_mese[df_pun_mese['Fascia'] == 'F2'][col_pun].mean() / 1000
                 f3_pr = df_pun_mese[df_pun_mese['Fascia'] == 'F3'][col_pun].mean() / 1000
                 f0_pr = df_pun_mese[col_pun].mean() / 1000
 
-                # 3. Calcolo Consumi su Fasce
                 df_carico['Fascia'] = df_carico.apply(lambda r: assegna_fascia(r, festivita), axis=1)
                 
                 consumo_tot = df_carico[col_kwh].sum()
@@ -126,7 +133,7 @@ if uploaded_file:
                 cons_f2 = df_carico[df_carico['Fascia'] == 'F2'][col_kwh].sum()
                 cons_f3 = df_carico[df_carico['Fascia'] == 'F3'][col_kwh].sum()
 
-                # --- RIQUADRO 1: MONORARIA ---
+                # --- RIQUADRO 1 ---
                 st.markdown("---")
                 st.subheader("Riquadro 1: Calcolo su Base Monoraria (F0)")
                 spesa_f0 = consumo_tot * f0_pr
@@ -135,7 +142,7 @@ if uploaded_file:
                 c2.metric("PUN Medio F0 (€/kWh)", f"{f0_pr:.6f}")
                 c3.metric("Totale Spesa F0", f"€ {spesa_f0:,.2f}")
 
-                # --- RIQUADRO 2: FASCE ---
+                # --- RIQUADRO 2 ---
                 st.markdown("---")
                 st.subheader("Riquadro 2: Calcolo su Fasce (F1, F2, F3)")
                 spesa_f1, spesa_f2, spesa_f3 = cons_f1*f1_pr, cons_f2*f2_pr, cons_f3*f3_pr
@@ -149,7 +156,7 @@ if uploaded_file:
                 })
                 st.table(res_fasce.style.format({'Energia (kWh)': '{:.2f}', 'Prezzo (€/kWh)': '{:.6f}', 'Totale (€)': '{:.2f}'}, na_rep="-"))
             else:
-                st.error(f"File GME per l'anno {anno_curva} non trovato nel repository (es. Anno {anno_curva}.xlsx)")
+                st.error(f"File GME per l'anno {anno_curva} non trovato.")
 
     except Exception as e:
         st.error(f"Errore durante l'elaborazione del file: {e}")
